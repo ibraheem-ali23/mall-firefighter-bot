@@ -1,0 +1,61 @@
+{
+  "vision": {
+    "timestamp": 1796662800.0,
+    "status": "FIRE",
+    "confidence": 0.95,
+    "fire_cells": [
+      {
+        "row": 4,
+        "col": 3,
+        "conf": 0.93
+      },
+      {
+        "row": 4,
+        "col": 4,
+        "conf": 0.93
+      }
+    ],
+    "robot": {
+      "detected": true,
+      "row": 2,
+      "col": 2,
+      "heading": "S"
+    }
+  },
+  "navigation": {
+    "selected_fire_zone": "food_court",
+    "fire_cluster_cells": [
+      [
+        4,
+        3
+      ],
+      [
+        4,
+        4
+      ]
+    ],
+    "target_standoff_cell": [
+      3,
+      3
+    ],
+    "priority_score": 6.4,
+    "water_allowed": true,
+    "path": [
+      [
+        2,
+        2
+      ],
+      [
+        3,
+        2
+      ],
+      [
+        3,
+        3
+      ]
+    ],
+    "action_state": "NAVIGATING",
+    "next_command": "F",
+    "reason": "Heading to standoff [3, 3] for Food Court fire (2 cell(s), 2 steps away)"
+  }
+}
