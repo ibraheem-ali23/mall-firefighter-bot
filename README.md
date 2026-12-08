@@ -16,7 +16,7 @@ A camera-guided robot that detects fires in a mall model, ranks them by danger, 
         |  latest_frame.jpg                  | NavigationDecision
         v                                    v
  +-----------------------------------------------------------------------+
- |  shared/live_state.json  +  shared/latest_frame.jpg                   |
+ |  shared/state.json (Member 2, schema_v1)  +  shared/latest_frame.jpg  |
  |  (contract: shared/schemas.py  ·  map & zones: shared/config.json)    |
  +-----------------------------------+-----------------------------------+
                                      | polled every 0.5 s
@@ -30,11 +30,11 @@ A camera-guided robot that detects fires in a mall model, ranks them by danger, 
 
 ## Repository layout
 ```
-shared/       config.json (grid, walls, zones, exits, Bluetooth) · schemas.py (JSON contract + atomic writers)
+shared/       config.json (Member 2 schema: grid.size/cell_cm/walls, zones) · config_loader.py · schemas.py (contract + atomic writers)
 dashboard/    app.py (Streamlit console) · simulator.py (planner + virtual robot) · live_feed.py (Live Mode hardening)
 rag/          mall_safety_sop.md (knowledge base) · copilot.py (RAG pipeline) · test_copilot.py
-tests/        verify_rag_e2e.py (end-to-end verification suite)
-vision/       Member 1 workspace      navigation/  Member 2 workspace
+tests/        verify_rag_e2e.py (end-to-end suite) · test_vision_detector.py (vision contract tests)
+vision/       detector.py (get_vision_state) · run_demo.py · synthetic.py      navigation/  Member 2 workspace
 hardware/     Members 4 & 5 workspace docs/        contracts, report, slides
 ```
 
@@ -58,11 +58,18 @@ streamlit run dashboard/app.py
 
 # 3) run the tests (exit code 0 = everything passes)
 python tests/verify_rag_e2e.py
+python tests/test_vision_detector.py
+python tests/benchmark.py           # latency table (ms / FPS) for every real-time path
 ```
+Camera-free vision demo: `python vision/run_demo.py --synthetic --frames 20` (see [`vision/README.md`](vision/README.md)).
 In the sidebar, **Simulation Mode** lets you demo everything without hardware. Try the *Electrical Room Fire - Safety Gate* scenario.
 
 ## Pushing live data (Members 1 & 2)
-Each producer updates **only its own key** in `shared/live_state.json`, always through the atomic helpers:
+**Integrated pipeline:** Member 2's controller calls `vision.detector.get_vision_state(frame)` and writes
+`shared/state.json` (schema_v1). The dashboard reads that file first and shows its telemetry, so no extra code is needed.
+
+**Standalone / legacy:** without the controller, each producer updates **only its own key** in `shared/live_state.json`,
+always through the atomic helpers:
 ```python
 import sys, time
 from pathlib import Path
@@ -97,4 +104,4 @@ The dashboard's **Live Mode** never crashes on bad input. While no valid vision 
 ## AI co-pilot keys (optional)
 The co-pilot works fully offline. For LLM-enhanced wording, set `GEMINI_API_KEY` or `GROQ_API_KEY` as an environment variable, or paste a key into *AI Co-pilot Settings* in the sidebar. **Never commit keys.** `.env` is git-ignored.
 
-More detail: [`dashboard/README.md`](dashboard/README.md) · [`docs/README.md`](docs/README.md)
+More detail: [`dashboard/README.md`](dashboard/README.md) · [`docs/README.md`](docs/README.md) · [`docs/MERGE_WITH_MEMBER2.md`](docs/MERGE_WITH_MEMBER2.md)
