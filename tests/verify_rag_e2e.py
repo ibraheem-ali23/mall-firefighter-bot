@@ -10,9 +10,15 @@ d) Real Streamlit UI test (streamlit.testing.v1.AppTest): type + Ask, Quick Ques
    empty-Ask default, persistence across robot steps, all zones render, no exceptions
 e) Contract consistency (config <-> schemas <-> simulator <-> co-pilot) and
    Live Mode hardening (malformed live_state.json never crashes; atomic writers)
+f) Member 2 schema_v1 live feed (shared/state.json): all action states, null keys,
+   telemetry, file discovery, co-pilot NO WATER trigger, and a software pipeline
+   Vision (vision/detector.py) -> Member 2-style planner -> state.json -> dashboard
+g) Config compatibility (our shared/config.json + Member-2-formatted variants) and
+   real-time performance budgets (tests/benchmark.py)
 """
 
 import ast
+import os
 import re
 import sys
 import time
@@ -21,6 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 
 from rag import copilot  # noqa: E402
 
@@ -243,6 +250,39 @@ def check_d():
     assert "[SOP-04]" in page_html(at)
     print("[ok] Q&A answer persisted across 3 robot steps")
 
+    # 5) sidebar: Live Mode shows ONLY live integration + co-pilot settings (no stale sim widgets)
+    sim_only = set(MallSimulatorScenarios()) | {"Fire", "Smoke", "Clear", "Step", "Reset"}
+
+    def sidebar_report(label):
+        buttons = {b.label for b in at.button}
+        experts = [e for e in at.expander if e.label == "AI Co-pilot Settings"]
+        return buttons & sim_only, len(at.toggle), len(at.multiselect), len(experts)
+
+    at.radio(key="mode").set_value("Live Mode")
+    at.run()
+    assert not at.exception, f"live mode: exception {at.exception}"
+    leaked, toggles, multis, experts = sidebar_report("live")
+    assert not leaked and toggles == 0 and multis == 0, f"sim controls leaked into Live Mode: {leaked}"
+    assert experts == 1, f"'AI Co-pilot Settings' rendered {experts} times"
+    at.button(key="qq_0").click()
+    at.run()
+    assert "SOP-02" in at.session_state["copilot_last_qa"]["sources"], "Q&A broken in Live Mode"
+    at.run()
+    assert at.session_state["copilot_last_qa"]["question"].startswith("Can we spray water")
+    print("[ok] Live Mode: zero simulation widgets, one co-pilot expander, Q&A works and persists on refresh")
+
+    at.radio(key="mode").set_value("Simulation Mode")
+    at.run()
+    leaked, toggles, multis, experts = sidebar_report("sim")
+    assert leaked == sim_only and toggles == 1 and multis == 1 and experts == 1
+    print("[ok] back to Simulation Mode: all simulation controls restored, one co-pilot expander")
+
+
+def MallSimulatorScenarios():
+    sys.path.insert(0, str(ROOT / "dashboard"))
+    from simulator import MallSimulator
+    return MallSimulator.SCENARIOS
+
 
 # ------------------------------------------------------------------ (e)
 def check_e():
@@ -314,9 +354,268 @@ def check_e():
     json.dumps(good)
 
 
+# ------------------------------------------------------------------ (f)
+def check_f():
+    header("(f) Member 2 schema_v1 Live Feed + Vision Pipeline")
+    import json
+    import os
+    import tempfile
+    sys.path.insert(0, str(ROOT / "dashboard"))
+    from live_feed import V1_ACTION_STATES, load_live_state
+    from shared import schemas
+    from simulator import MallMap, load_config
+
+    mall = MallMap(load_config())
+    keys = ["schema_version", "timestamp", "action_state", "selected_fire_zone", "selected_fire_cluster",
+            "fire_clusters", "target_standoff_cell", "path", "next_command", "commands_queue", "water_allowed",
+            "priority_score", "robot_position", "robot_heading", "last_ack", "flame_confirmed", "pump_on",
+            "bluetooth_connected", "obstacle_detected", "error_code", "error_message", "warnings", "command_log"]
+
+    def v1(**kw):
+        d = {k: None for k in keys}
+        d.update(schema_version="schema_v1", timestamp=time.time())
+        d.update(kw)
+        return d
+
+    elec = {"id": 1, "cells": [[0, 4], [0, 5]], "size": 2, "zone": "electrical_room", "water_allowed": False}
+    food = {"id": 2, "cells": [{"row": 4, "col": 3}, {"row": 4, "col": 4}], "size": 2, "zone": "food_court",
+            "water_allowed": True}
+
+    with tempfile.TemporaryDirectory() as d:
+        shared = Path(d)
+
+        def load(payload, name="state.json"):
+            for f in shared.iterdir():
+                f.unlink()
+            if payload is not None:
+                schemas.write_live_state(str(shared / name), payload)
+            return load_live_state(shared, mall)
+
+        # every key null (Member 2 before the first decision)
+        out = load(v1(timestamp=None))
+        assert out["source"] == "state.json" and out["schema"] == "schema_v1" and out["mission_state"] == "IDLE"
+        assert not schemas.validate_vision_state(out["vision"]) and out["navigation"]["next_command"] == "S"
+        print(f"[ok] all-null schema_v1 frame -> IDLE, no crash ({len(out['issues'])} info issue)")
+
+        # every action state renders to a valid internal decision
+        for st_name in V1_ACTION_STATES:
+            o = load(v1(action_state=st_name, fire_clusters=[food], robot_position=[2, 2], robot_heading="S"))
+            assert o["mission_state"] == st_name
+            assert o["navigation"]["action_state"] in schemas.ACTION_STATES
+        print(f"[ok] all {len(V1_ACTION_STATES)} schema_v1 action_state values adapt cleanly")
+
+        # SAFETY_HOLD in the electrical room -> co-pilot NO WATER SOP
+        o = load(v1(action_state="SAFETY_HOLD", selected_fire_zone="electrical_room", selected_fire_cluster=elec,
+                    fire_clusters=[elec], target_standoff_cell=[1, 4], next_command="S", water_allowed=None,
+                    robot_position=[1, 4], robot_heading="n", bluetooth_connected=False, last_ack="K"))
+        nav = o["navigation"]
+        assert nav["action_state"] == "SAFETY_HOLD" and nav["water_allowed"] is False   # config enforces no water
+        assert {(f["row"], f["col"]) for f in o["vision"]["fire_cells"]} == {(0, 4), (0, 5)}   # clusters flattened
+        assert o["vision"]["robot"] == {"detected": True, "row": 1, "col": 4, "heading": "N"}
+        plan = copilot.get_emergency_plan(nav["selected_fire_zone"], "FIRE", nav["water_allowed"],
+                                          nav["fire_cluster_cells"])
+        assert plan["water_allowed"] is False and "SOP-02" in plan["retrieved_sources"]
+        assert "no water" in plan["safety_warning"].lower()
+        print(f"[ok] SAFETY_HOLD electrical_room -> water locked, co-pilot {plan['retrieved_sources'][:2]} NO WATER")
+
+        # OBSTACLE_BLOCKED + telemetry + warnings + command_log
+        o = load(v1(action_state="OBSTACLE_BLOCKED", selected_fire_zone="food_court", fire_clusters=[food],
+                    obstacle_detected=True, last_ack="O", pump_on=False, bluetooth_connected=True,
+                    robot_position={"row": 3, "col": 2}, robot_heading="E", warnings=["IR obstacle 12 cm"],
+                    command_log=["F ok", {"cmd": "R", "ack": "K"}, "Z?"], commands_queue=["F", "W", "?"]))
+        assert o["navigation"]["action_state"] == "BLOCKED" and o["mission_state"] == "OBSTACLE_BLOCKED"
+        assert o["telemetry"] == {"bluetooth_connected": True, "pump_on": False, "flame_confirmed": None,
+                                  "obstacle_detected": True, "last_ack": "O"}
+        assert [e["cmd"] for e in o["command_log"]] == ["F", "R"] and o["navigation"]["commands_queue"] == ["F", "W"]
+        assert o["controller_warnings"] == ["IR obstacle 12 cm"]
+        print("[ok] OBSTACLE_BLOCKED -> telemetry, warnings, command_log and queue adapted")
+
+        # COMPLETED / COMMUNICATION_ERROR / safety violation / ISO timestamp
+        o = load(v1(action_state="COMPLETED", robot_position=[3, 3], robot_heading="S"))
+        assert o["mission_state"] == "COMPLETED" and o["vision"]["status"] == "SAFE"
+        o = load(v1(action_state="COMMUNICATION_ERROR", error_code="BT_TIMEOUT", error_message="no ACK in 2 s"))
+        assert (o["error_code"], o["error_message"]) == ("BT_TIMEOUT", "no ACK in 2 s")
+        o = load(v1(action_state="SPRAYING", selected_fire_zone="electrical_room", fire_clusters=[elec],
+                    next_command="W", water_allowed=True, timestamp="2026-12-08T10:00:00Z"))
+        assert any("SAFETY VIOLATION" in i for i in o["issues"]) and o["stale"] is True
+        print("[ok] COMPLETED, COMMUNICATION_ERROR, W-in-electrical violation and ISO timestamps handled")
+
+        # discovery: state.json wins; broken state.json falls back to live_state.json
+        legacy = {"vision": {"timestamp": time.time(), "status": "SMOKE", "confidence": 0.8, "fire_cells": [],
+                             "robot": {"detected": False, "row": None, "col": None, "heading": None}}}
+        schemas.write_live_state(str(shared / "live_state.json"), legacy)
+        schemas.write_live_state(str(shared / "state.json"), v1(action_state="COMPLETED"))
+        assert load_live_state(shared, mall)["source"] == "state.json"
+        (shared / "state.json").write_text("{half-written", encoding="utf-8")
+        o = load_live_state(shared, mall)
+        assert o["source"] == "live_state.json" and o["schema"] == "legacy" and o["vision"]["status"] == "SMOKE"
+        assert any("state.json" in i for i in o["issues"])
+        for f in shared.iterdir():
+            f.unlink()
+        o = load_live_state(shared, mall)
+        assert o["source"] is None and o["has_vision"] is False
+        print("[ok] discovery: state.json > live_state.json, broken file falls back, none -> AWAITING")
+
+        # Windows file locking: reader retries on PermissionError; concurrent writer never yields a torn read
+        import builtins
+        import threading
+        import live_feed as lf
+        schemas.write_live_state(str(shared / "state.json"), v1(action_state="NAVIGATING"))
+        real_open, fails = builtins.open, {"n": 2}
+
+        def flaky_open(path, *args, **kwargs):
+            if str(path).endswith("state.json") and fails["n"] > 0:
+                fails["n"] -= 1
+                raise PermissionError(13, "The process cannot access the file")   # WinError 32 analogue
+            return real_open(path, *args, **kwargs)
+        builtins.open = flaky_open
+        try:
+            data, err = lf.read_json_file(shared / "state.json")
+        finally:
+            builtins.open = real_open
+        assert err is None and data["action_state"] == "NAVIGATING", (data, err)
+
+        stop, errors, reads = threading.Event(), [], {"n": 0}
+
+        def writer():
+            i = 0
+            while not stop.is_set():
+                schemas.write_live_state(str(shared / "state.json"),
+                                         v1(action_state=V1_ACTION_STATES[i % 10], fire_clusters=[food],
+                                            robot_position=[2, 2], robot_heading="S"))
+                i += 1
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        t_end = time.time() + 1.5
+        while time.time() < t_end:
+            o = load_live_state(shared, mall)
+            reads["n"] += 1
+            if o["source"] != "state.json" or o["mission_state"] not in V1_ACTION_STATES:
+                errors.append((o["source"], o["issues"][:1]))
+        stop.set()
+        t.join(timeout=5)
+        assert not errors, f"torn/failed reads under concurrent writes: {errors[:3]}"
+        print(f"[ok] Windows-safe I/O: PermissionError retried; {reads['n']} reads during concurrent writes, 0 torn")
+
+        # software pipeline: Vision -> Member 2-style planner -> state.json -> dashboard adapter
+        os.environ["VISION_EXPORT_FRAME"] = "0"
+        from vision import detector
+        from vision.synthetic import make_frame
+        detector.reset_detector(temporal_window=1)
+        vstate = detector.get_vision_state(make_frame(fire_cells=[(4, 3), (4, 4)], robot=(2, 2, "S")))
+        rb = vstate["robot"]
+        fires = {(f["row"], f["col"]) for f in vstate["fire_cells"]}
+        dec = mall.decide(fires, (rb["row"], rb["col"]), rb["heading"])
+        payload = v1(action_state=dec["action_state"].replace("EXTINGUISHING", "SPRAYING"),
+                     selected_fire_zone=dec["selected_fire_zone"],
+                     selected_fire_cluster={"id": 0, "cells": dec["fire_cluster_cells"],
+                                            "size": len(dec["fire_cluster_cells"]),
+                                            "zone": dec["selected_fire_zone"], "water_allowed": dec["water_allowed"]},
+                     fire_clusters=[{"id": 0, "cells": dec["fire_cluster_cells"]}],
+                     target_standoff_cell=dec["target_standoff_cell"], path=dec["path"],
+                     next_command=dec["next_command"], water_allowed=dec["water_allowed"],
+                     priority_score=dec["priority_score"], robot_position=[rb["row"], rb["col"]],
+                     robot_heading=rb["heading"], bluetooth_connected=False)
+        out = load(json.loads(json.dumps(payload)))
+        assert {(f["row"], f["col"]) for f in out["vision"]["fire_cells"]} == fires == {(4, 3), (4, 4)}
+        assert out["navigation"]["selected_fire_zone"] == "food_court" and out["navigation"]["path"] == dec["path"]
+        assert out["vision"]["robot"]["detected"] and out["navigation"]["next_command"] == dec["next_command"]
+        print(f"[ok] pipeline: detector {sorted(fires)} -> planner {dec['action_state']} '{dec['next_command']}' "
+              f"-> state.json -> dashboard (zone {out['navigation']['selected_fire_zone']})")
+
+
+# ------------------------------------------------------------------ (g)
+M2_SMOKE = r"""
+import os, sys, time, tempfile
+from pathlib import Path
+ROOT = Path(sys.argv[1]); sys.path[:0] = [str(ROOT), str(ROOT / "dashboard")]
+os.environ["VISION_EXPORT_FRAME"] = "0"
+from shared.config_loader import load_config
+from simulator import MallMap, MallSimulator
+from rag import copilot
+from vision import detector
+from vision.synthetic import make_frame
+from live_feed import load_live_state
+from shared.schemas import write_live_state
+cfg = load_config(); mall = MallMap(cfg); sim = MallSimulator(cfg)
+sim.load_scenario("Electrical Room Fire - Safety Gate"); assert sim.decision["action_state"] == "SAFETY_HOLD"
+sim.load_scenario("Food Court Fire")
+for _ in range(60):
+    if sim.is_settled(): break
+    sim.step()
+assert not sim.fires, "simulator did not extinguish"
+for z, info in cfg["zones"].items():
+    p = copilot.get_emergency_plan(z, "FIRE", info["water_allowed"], None)
+    assert p["evacuation_steps"] and p["retrieved_sources"], z
+    zone_cells = {tuple(c) for c in info["cells"]} if isinstance(info["cells"], list) else set()
+    if any(tuple(e) not in zone_cells for e in cfg["exits"].values()):   # a usable exit outside the fire zone
+        assert p["nearest_exits"], z
+    assert all(tuple(cfg["exits"][e]) not in zone_cells for e in p["nearest_exits"]), "routed into the fire zone"
+detector.reset_detector(temporal_window=1)
+s = detector.get_vision_state(make_frame(fire_cells=[(4, 3), (0, 3)], robot=(2, 2, "S")))
+assert [(f["row"], f["col"]) for f in s["fire_cells"]] == [(4, 3)], s
+with tempfile.TemporaryDirectory() as d:
+    write_live_state(str(Path(d) / "state.json"), {"schema_version": "schema_v1", "timestamp": time.time(),
+        "action_state": "NAVIGATING", "selected_fire_zone": "default", "fire_clusters": [{"cells": [[2, 0]]}],
+        "robot_position": [3, 2], "robot_heading": "W", "next_command": "F", "water_allowed": True})
+    o = load_live_state(Path(d), mall)
+    assert o["navigation"]["selected_fire_zone"] == cfg["default_zone"] and not o["issues"], o["issues"]
+print(f"OK grid={cfg['rows']}x{cfg['cols']} cell_cm={cfg['cell_cm']} default_zone={cfg['default_zone']} "
+      f"exits={len(cfg['exits'])} robot_start={cfg['robot_start']['row']},{cfg['robot_start']['col']}")
+"""
+
+
+def check_g():
+    header("(g) Config Compatibility & Performance Budgets")
+    import json
+    import subprocess
+    import tempfile
+    from shared.config_loader import load_config
+
+    cfg = load_config()
+    raw = json.loads((ROOT / "shared" / "config.json").read_text(encoding="utf-8"))
+    assert {"size", "cell_cm", "walls"} <= set(raw["grid"]), "config.json must use Member 2's grid schema"
+    assert {"electrical_room", "food_court", "main_exit", "default"} <= set(raw["zones"])
+    assert all({"cells", "weight", "water_allowed"} <= set(z) for z in raw["zones"].values())
+    assert cfg["rows"] == cfg["cols"] == raw["grid"]["size"] and cfg["default_zone"] == "default"
+    print(f"[ok] shared/config.json matches Member 2 schema (grid.size/cell_cm/walls, 4 zones incl. 'default')")
+
+    walls = raw["grid"]["walls"]
+    zones = {k: v for k, v in raw["zones"].items() if k != "default"}
+    variants = {
+        "member2: default cells []": {"grid": {"size": 6, "cell_cm": 25, "walls": walls},
+                                      "zones": {**zones, "default": {"cells": [], "weight": 1.0, "water_allowed": True}}},
+        "member2: default without cells": {"grid": {"size": 6, "cell_cm": 25, "walls": walls},
+                                           "zones": {**zones, "default": {"weight": 1.0, "water_allowed": True}}},
+        "member2: no default zone": {"grid": {"size": 6, "cell_cm": 25, "walls": walls}, "zones": zones},
+        "legacy flat layout": {"grid_rows": 6, "grid_cols": 6, "walls": walls,
+                               "zones": {**zones, "retail_corridor": {"cells": "default", "weight": 1.0,
+                                                                      "water_allowed": True}}},
+        "ours (shared/config.json)": raw,
+    }
+    with tempfile.TemporaryDirectory() as d:
+        for name, variant in variants.items():
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps(variant), encoding="utf-8")
+            env = {**os.environ, "MALL_CONFIG_PATH": str(path), "PYTHONIOENCODING": "utf-8"}
+            r = subprocess.run([sys.executable, "-c", M2_SMOKE, str(ROOT)], capture_output=True, text=True,
+                               env=env, timeout=120)
+            assert r.returncode == 0, f"{name}: {r.stderr[-600:]}"
+            print(f"[ok] {name:32} -> {r.stdout.strip()}")
+
+    from benchmark import BUDGETS_MS, run_benchmarks
+    results = run_benchmarks(repeat=20)
+    for name, res in results.items():
+        print(f"[{'ok' if res['mean'] <= BUDGETS_MS[name] else '!!'}] {name:22} {res['mean']:7.2f} ms "
+              f"(budget {BUDGETS_MS[name]:.0f} ms, {1000 / max(res['mean'], 1e-6):.0f}/s)")
+        assert res["mean"] <= BUDGETS_MS[name], f"{name} too slow: {res['mean']:.1f} ms"
+
+
 if __name__ == "__main__":
     for name, fn in [("a) Retrieval & plans", check_a), ("b) Q&A + report", check_b),
                      ("c) No raw HTML", check_c), ("e) Contract & Live hardening", check_e),
+                     ("f) schema_v1 feed + vision pipeline", check_f),
+                     ("g) config compat + performance", check_g),
                      ("d) Streamlit UI (AppTest)", check_d)]:
         check(name, fn)
     header("SUMMARY")
