@@ -39,7 +39,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 SOP_PATH = ROOT / "rag" / "mall_safety_sop.md"
-CONFIG_PATH = ROOT / "shared" / "config.json"
+from shared.config_loader import config_path, load_config, zone_label  # noqa: E402
+
+CONFIG_PATH = config_path()
 
 ENGINE_LLM = "LLM + RAG"
 ENGINE_LOCAL = "Local RAG (Offline-Safe)"
@@ -52,6 +54,7 @@ ZONE_SECTION = {
     "food_court": "SOP-03",
     "main_exit": "SOP-04",
     "retail_corridor": "SOP-05",
+    "default": "SOP-05",              # Member 2 config name for the corridor zone
 }
 
 # ============================================================== SOP parsing
@@ -149,8 +152,7 @@ class KnowledgeBase:
         self.by_id = {c.section_id: c for c in self.chunks}
         docs = [f"{c.title} {c.zone.replace('_', ' ')} {c.text}" for c in self.chunks]
         self.index = TfidfIndex(docs)
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            self.config = json.load(f)
+        self.config = load_config()
 
     def search(self, query: str, k: int = 3, boost_zone: Optional[str] = None,
                exclude: Tuple[str, ...] = ()) -> List[Tuple[Chunk, float]]:
@@ -177,7 +179,7 @@ def _nearest_exits(zone: str, fire_cells: Optional[list], limit: int = 2) -> Lis
     cfg = get_kb().config
     exits = cfg.get("exits", {})
     walls = cfg["walls"]
-    rows, cols = cfg["grid_rows"], cfg["grid_cols"]
+    rows, cols = cfg["rows"], cfg["cols"]
 
     fires = set()
     for f in fire_cells or []:
@@ -440,6 +442,8 @@ def ask_sop_copilot(question: str, current_context: dict = None) -> dict:
     try:
         ctx = current_context or {}
         zone = ctx.get("zone")
+        if zone == "default":                 # SOP sections tag the corridor as retail_corridor
+            zone = "retail_corridor"
         key = (question.lower(), zone, ctx.get("status"), _llm["provider"])
         if key in _qa_cache:
             return dict(_qa_cache[key])
@@ -480,7 +484,7 @@ def generate_incident_report(vision_state: dict, nav_decision: dict, emergency_p
     robot = v.get("robot") or {}
     fires = ", ".join(f"[{f['row']},{f['col']}] ({f.get('conf', 0):.0%})"
                       for f in v.get("fire_cells", [])) or "none"
-    zone = (p.get("zone") or n.get("selected_fire_zone") or "unknown").replace("_", " ").title()
+    zone = zone_label(p.get("zone") or n.get("selected_fire_zone")) or "Unknown"
     try:
         checklist = get_kb().by_id["SOP-07"].lists.get("Checklist", [])
     except Exception:

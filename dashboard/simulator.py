@@ -11,7 +11,6 @@ Run `python dashboard/simulator.py` for a quick text demo.
 
 from __future__ import annotations
 
-import json
 import sys
 import time
 from collections import deque
@@ -22,13 +21,15 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from shared.config_loader import config_path, normalize_config, zone_label  # noqa: E402
+from shared.config_loader import load_config as _load_shared_config  # noqa: E402
 from shared.schemas import (  # noqa: E402
     NavigationDecision,
     VisionState,
     idle_navigation_decision,
 )
 
-CONFIG_PATH = ROOT / "shared" / "config.json"
+CONFIG_PATH = config_path()
 
 Pos = Tuple[int, int]
 
@@ -39,24 +40,23 @@ DELTA = {"N": (-1, 0), "E": (0, 1), "S": (1, 0), "W": (0, -1)}
 W_ZONE, W_CLUSTER, W_DIST = 2.0, 1.0, 0.3
 
 
-def load_config(path: Path = CONFIG_PATH) -> dict:
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+def load_config(path: Optional[Path] = None) -> dict:
+    """Normalized shared/config.json (Member 2 grid/zones schema or legacy layout)."""
+    return _load_shared_config(path)
 
 
 class MallMap:
     """Static map knowledge + stateless planner."""
 
     def __init__(self, config: dict):
+        if "default_zone" not in config:            # raw dict passed in -> normalize it
+            config = normalize_config(config)
         self.config = config
-        self.rows = config["grid_rows"]
-        self.cols = config["grid_cols"]
+        self.rows = config["rows"]
+        self.cols = config["cols"]
         self.walls = config["walls"]
         self.zones = config["zones"]
-
-        self.default_zone = next(
-            (n for n, z in self.zones.items() if z["cells"] == "default"), "retail_corridor"
-        )
+        self.default_zone = config["default_zone"]
         self.zone_of: Dict[Pos, str] = {}
         for r in range(self.rows):
             for c in range(self.cols):
@@ -208,7 +208,7 @@ class MallMap:
             "water_allowed": best["water"],
             "path": [list(p) for p in path],
         }
-        zname = best["zone"].replace("_", " ").title()
+        zname = zone_label(best["zone"])
 
         # ---- SAFETY GATE ----
         if not best["water"]:

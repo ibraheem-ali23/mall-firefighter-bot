@@ -1,14 +1,16 @@
 {
-  "grid_rows": 6,
-  "grid_cols": 6,
-  "walls": [
-    [0, 0, 0, 1, 0, 0],
-    [0, 1, 0, 0, 0, 0],
-    [0, 1, 0, 1, 1, 0],
-    [0, 0, 0, 0, 1, 0],
-    [1, 1, 0, 0, 0, 0],
-    [0, 0, 0, 1, 0, 0]
-  ],
+  "grid": {
+    "size": 6,
+    "cell_cm": 30,
+    "walls": [
+      [0, 0, 0, 1, 0, 0],
+      [0, 1, 0, 0, 0, 0],
+      [0, 1, 0, 1, 1, 0],
+      [0, 0, 0, 0, 1, 0],
+      [1, 1, 0, 0, 0, 0],
+      [0, 0, 0, 1, 0, 0]
+    ]
+  },
   "zones": {
     "electrical_room": {
       "cells": [[0, 4], [0, 5]],
@@ -25,8 +27,8 @@
       "weight": 3.0,
       "water_allowed": true
     },
-    "retail_corridor": {
-      "cells": "default",
+    "default": {
+      "cells": [],
       "weight": 1.0,
       "water_allowed": true
     }
@@ -37,6 +39,6 @@
     "South Emergency Exit S-2": [5, 5],
     "North Service Exit N-1": [0, 0]
   },
-  "robot_start":{"row": 2, "col": 2, "heading": "S"},
+  "robot_start": {"row": 2, "col": 2, "heading": "S"},
   "bluetooth": {"port": "COM5", "baud_rate": 9600}
 }
