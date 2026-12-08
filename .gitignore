@@ -19,6 +19,7 @@ secrets.toml
 .streamlit/secrets.toml
 
 # --- Runtime files written by Vision / Navigation during live runs
+shared/state.json
 shared/live_state.json
 shared/latest_frame.jpg
 shared/*.tmp

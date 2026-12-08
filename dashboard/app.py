@@ -23,12 +23,12 @@ for p in (ROOT, ROOT / "dashboard"):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-from live_feed import normalize_live_state  # noqa: E402
+from live_feed import ERROR_STATES, load_live_state  # noqa: E402
 from rag import copilot  # noqa: E402
-from shared.schemas import read_live_state  # noqa: E402
+from shared.config_loader import zone_label  # noqa: E402
 from simulator import MallMap, MallSimulator, load_config  # noqa: E402
 
-LIVE_STATE = ROOT / "shared" / "live_state.json"
+SHARED_DIR = ROOT / "shared"
 LATEST_FRAME = ROOT / "shared" / "latest_frame.jpg"
 POLL_SECONDS = 0.5
 AUTO_STEP_SECONDS = 0.6
@@ -39,7 +39,7 @@ C = {
     "border2": "#2A3240", "text": "#E6EDF3", "muted": "#8B949E", "dim": "#5C6370",
     "accent": "#39C5CF",                                   # neutral system accent (never an alert)
     "safe": "#3FB950", "smoke": "#D29922", "fire": "#F85149", "hold": "#A371F7",
-    "orange": "#DB6D28", "standoff": "#E3B341",
+    "orange": "#DB6D28", "standoff": "#E3B341", "teal": "#2BB5A0",
     # floor plan
     "corridor": "#131821", "wall": "#0C0F14", "hatch": "#1E2430",
     "electrical_room": "#191526", "food_court": "#1C1812", "main_exit": "#101C17",
@@ -239,6 +239,17 @@ section[data-testid="stSidebar"] { background:#0D1016; border-right:1px solid $b
 .issues { font-family:$mono; font-size:11px; color:#E3B341; background:rgba(210,153,34,.06); border:1px solid rgba(210,153,34,.35);
           border-radius:6px; padding:7px 12px; margin:-6px 0 14px 0; line-height:1.6; }
 .issues .t { font-weight:600; letter-spacing:.1em; color:$muted; }
+.telemetry { display:grid; grid-template-columns:auto repeat(5, minmax(0, 1fr)) auto; align-items:stretch; gap:8px;
+             background:$panel; border:1px solid $border; border-radius:6px; padding:8px; margin:-6px 0 14px 0; font-family:$mono; }
+.telemetry .th { display:flex; flex-direction:column; justify-content:center; gap:3px; padding:0 10px 0 6px;
+                 font-size:11px; font-weight:700; letter-spacing:.12em; color:$text; line-height:1.25; }
+.telemetry .th .ico { color:$accent; }
+.telemetry .tl { display:flex; flex-direction:column; justify-content:center; gap:3px; background:#0D1117;
+                 border:1px solid #2A3240; border-left:3px solid var(--tc); border-radius:5px; padding:7px 10px; min-width:0; }
+.telemetry .tl .k { font-size:11px; font-weight:600; letter-spacing:.12em; color:#AAB4BF; }
+.telemetry .tl .v { font-size:16px; font-weight:700; letter-spacing:.06em; color:var(--tc); white-space:nowrap;
+                    overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
+.telemetry .tn { display:flex; align-items:center; padding:0 6px; font-size:10.5px; color:#8B949E; letter-spacing:.06em; white-space:nowrap; }
 .warn { font-family:$mono; font-size:11px; color:#E3B341; }
 """)
 
@@ -272,10 +283,43 @@ def engine_badge(mode_name: str) -> str:
     return f'<span class="engine" style="color:{col};border-color:{col}55">{engine_label(mode_name)}</span>'
 
 
+TEL_ON = "#E6EDF3"        # readable neutral for "normal" values on the dark strip
+
+
+def telemetry_strip(tel, source, schema) -> str:
+    """HARDWARE / LINK TELEMETRY strip for Live Mode (schema_v1 fields), high contrast for demos."""
+    def tile(label, value, color):
+        return (f'<div class="tl" style="--tc:{color}"><span class="k">{label}</span>'
+                f'<span class="v">{value}</span></div>')
+    head = f'<div class="th">{icon("link", 13)}<span>HARDWARE /</span><span>LINK TELEMETRY</span></div>'
+    if not tel:
+        note = "legacy feed · no hardware fields" if source else "no controller connected"
+        return (f'<div class="telemetry">{head}' + "".join(tile(k, "N/A", C["dim"]) for k in
+                ("BT LINK", "PUMP", "IR FLAME", "OBSTACLE")) + tile("LAST ACK", "-", C["dim"])
+                + f'<div class="tn">{note}</div></div>')
+    bt, pump = tel.get("bluetooth_connected"), tel.get("pump_on")
+    flame, obstacle = tel.get("flame_confirmed"), tel.get("obstacle_detected")
+    ack = tel.get("last_ack") or "-"
+    ack_col = {"K": C["safe"], "O": C["standoff"], "B": C["fire"]}.get(ack, C["dim"])
+    return (f'<div class="telemetry">{head}'
+            + tile("BT LINK", "CONNECTED" if bt else "MOCK-OFFLINE", C["safe"] if bt else C["standoff"])
+            + tile("PUMP", "ON" if pump else "OFF", "#58A6FF" if pump else TEL_ON)
+            + tile("IR FLAME", "CONFIRMED" if flame else "CLEAR", C["fire"] if flame else TEL_ON)
+            + tile("OBSTACLE", "DETECTED" if obstacle else "CLEAR", C["standoff"] if obstacle else TEL_ON)
+            + tile("LAST ACK", html.escape(ack), ack_col)
+            + f'<div class="tn">{html.escape(source or "")}<br>{html.escape(schema or "")}</div></div>')
+
+
 # ================================================================ state
 @st.cache_resource
 def get_map() -> MallMap:
     return MallMap(load_config())
+
+
+@st.cache_resource
+def get_knowledge_base():
+    """Parse + index the SOP once per server process (never on a live refresh)."""
+    return copilot.get_kb()
 
 
 if "sim" not in st.session_state:
@@ -284,14 +328,18 @@ if "sim" not in st.session_state:
     st.session_state.warn = []
 sim: MallSimulator = st.session_state.sim
 mall = get_map()
+kb = get_knowledge_base()
 
 
 # ================================================================ sidebar
+# Runs only on full reruns (fragments below never touch it), and every full run now
+# completes normally, so Streamlit removes widgets of the other mode: no stale or
+# duplicated controls when switching between Simulation and Live Mode.
 with st.sidebar:
     html_md(f"""<div class="brand"><div class="mk">{icon('console', 16)}</div>
         <div><div class="t">COMMAND CONSOLE</div><div class="s">MALL FIRE-SAFETY · UNIT FR-01</div></div></div>""")
-    mode = st.radio("Mode", ["Simulation Mode", "Live Mode"], horizontal=False,
-                    help="Live Mode polls shared/live_state.json and shared/latest_frame.jpg")
+    mode = st.radio("Mode", ["Simulation Mode", "Live Mode"], horizontal=False, key="mode",
+                    help="Live Mode polls shared/state.json (Member 2), then shared/live_state.json")
 
     if mode == "Simulation Mode":
         html_md('<div class="micro">Scenarios</div>')
@@ -301,10 +349,9 @@ with st.sidebar:
                 st.session_state.auto = False
 
         html_md('<div class="micro">Manual cell control</div>')
-        free_cells = sorted(mall.zone_of)
         picked = st.multiselect(
-            "Cells", free_cells,
-            format_func=lambda p: f"[{p[0]},{p[1]}] {mall.zone_of[p].replace('_', ' ')}")
+            "Cells", sorted(mall.zone_of),
+            format_func=lambda p: f"[{p[0]},{p[1]}] {zone_label(mall.zone_of[p])}")
         c1, c2, c3 = st.columns(3)
         if c1.button("Fire", use_container_width=True) and picked:
             st.session_state.warn = sim.set_hazard(picked, "FIRE")
@@ -325,13 +372,15 @@ with st.sidebar:
             st.session_state.warn = []
         st.session_state.auto = st.toggle("Auto-run", value=st.session_state.auto)
     else:
+        st.session_state.auto = False
         html_md(f"""<div class="micro">Live integration</div><div class="sbinfo">
-            POLL&nbsp;&nbsp;&nbsp;{POLL_SECONDS:.1f} s<br>STATE&nbsp;&nbsp;shared/live_state.json<br>
+            POLL&nbsp;&nbsp;&nbsp;{POLL_SECONDS:.1f} s<br>STATE&nbsp;&nbsp;shared/state.json<br>
+            <span class="dim">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;fallback: live_state.json</span><br>
             FRAME&nbsp;&nbsp;shared/latest_frame.jpg</div>""")
 
     html_md('<div class="sep"></div>')
     with st.expander("AI Co-pilot Settings"):
-        api_key = st.text_input("Gemini or Groq API key (optional)", type="password",
+        api_key = st.text_input("Gemini or Groq API key (optional)", type="password", key="copilot_api_key",
                                 help="Auto-detected: keys starting with gsk_ use Groq, others Gemini. "
                                      "Leave empty to use GEMINI_API_KEY / GROQ_API_KEY env vars, or offline mode.")
         copilot.set_api_key(api_key)
@@ -346,158 +395,154 @@ with st.sidebar:
     html_md(f'<div class="sbinfo" style="margin-top:10px">{icon("link", 12)}&nbsp; LINK&nbsp;&nbsp;'
             f'{bt["port"]} · {bt["baud_rate"]} BAUD</div>')
 
-
-# ================================================================ data source
-plan = None
-stale = False
-has_live_vision = True
-live_issues: list = []
-if mode == "Simulation Mode":
-    vision = sim.vision_state()
-    decision = sim.decision
-    smoke_cells = sim.smoke
-    log = sim.log
-else:
-    live = normalize_live_state(read_live_state(str(LIVE_STATE)), mall)
-    vision, has_live_vision, live_issues = live["vision"], live["has_vision"], live["issues"]
-    fires_live = {(f["row"], f["col"]) for f in vision["fire_cells"]}
-    rb = vision["robot"]
-    decision = live["navigation"]
-    if decision is None and rb.get("detected"):
-        # Member 2 not connected yet: plan locally from the vision state.
-        decision = mall.decide(fires_live, (rb["row"], rb["col"]), rb["heading"])
-    if decision is None:
-        decision = {"action_state": "IDLE", "selected_fire_zone": None, "fire_cluster_cells": [],
-                    "target_standoff_cell": None, "priority_score": 0.0, "water_allowed": True,
-                    "path": [], "next_command": "S", "reason": "Waiting for live data..."}
-    plan = live["emergency_plan"]
-    smoke_cells = set()
-    stale = live["stale"]
-    hist = st.session_state.setdefault("live_log", [])
-    if not hist or hist[-1]["cmd"] != decision["next_command"] or hist[-1]["reason"] != decision["reason"]:
-        hist.append({"tick": len(hist) + 1, "cmd": decision["next_command"],
-                     "state": decision["action_state"], "reason": decision["reason"]})
-        del hist[:-200]
-    log = hist
-
-fire_cells = {(f["row"], f["col"]) for f in vision["fire_cells"]}
-robot = vision["robot"]
+LIVE = mode == "Live Mode"
+REFRESH_S = POLL_SECONDS if LIVE else (AUTO_STEP_SECONDS if st.session_state.auto else None)
 
 
-# ================================================================ status bar
-state = decision["action_state"]
-zone_name = (decision.get("selected_fire_zone") or "").replace("_", " ").title()
-if not has_live_vision:
-    acc, ico_name, title = C["accent"], "link", "AWAITING LIVE DATA"
-    sub = live_issues[0] if live_issues else "Waiting for shared/live_state.json from Vision / Navigation"
-elif state == "SAFETY_HOLD":
-    acc, ico_name, title = C["hold"], "lock", "SAFETY HOLD — WATER LOCKED"
-    sub = f"Fire in {zone_name} · water interlock engaged · dispatch CO2 team and isolate power"
-elif vision["status"] == "FIRE":
-    acc, ico_name, title = C["fire"], "flame", "ACTIVE FIRE"
-    sub = f"{state.replace('_', ' ')} · target zone: {zone_name or '—'} · {len(fire_cells)} cell(s) burning"
-elif vision["status"] == "SMOKE":
-    acc, ico_name, title = C["smoke"], "alert", "SMOKE PRE-ALERT"
-    sub = "Smoke detected · no flame confirmed · robot on standby, pump off"
-else:
-    acc, ico_name, title = C["safe"], "shield", "SYSTEM NOMINAL"
-    sub = "All zones clear · no smoke or fire detected"
-if state == "BLOCKED":
-    sub = "Robot path BLOCKED · " + decision["reason"]
-live_dot = "live" if (state == "SAFETY_HOLD" or vision["status"] != "SAFE") else ""
-mode_pill = "LIVE FEED" if mode == "Live Mode" else "SIMULATION"
-stale_pill = (f'<span class="pill" style="color:{C["smoke"]};border-color:{C["smoke"]}66">STALE DATA</span>'
-              if stale and mode == "Live Mode" else "")
-html_md(f"""<div class="statusbar" style="--acc:{acc}">
-  <div class="sb-left"><span class="dot {live_dot}"></span>
-    <div><div class="sb-title">{icon(ico_name, 16)}{title}</div><div class="sb-sub">{html.escape(sub)}</div></div></div>
-  <div class="sb-right">{stale_pill}<span class="pill">{mode_pill}</span>
-    <span class="clock">{time.strftime('%H:%M:%S')}</span></div></div>""")
-if mode == "Live Mode" and live_issues and has_live_vision:
-    html_md('<div class="issues"><span class="t">LIVE DATA WARNINGS</span>'
-            + "".join(f"<div>{html.escape(i)}</div>" for i in live_issues[:4]) + "</div>")
+# ================================================================ view model (shared by all fragments)
+def build_view() -> dict:
+    """Read the active source once and derive everything the panels render."""
+    v = {"plan": None, "stale": False, "has_live_vision": True, "live_issues": [], "live": {},
+         "mission_state": None, "telemetry": None}
+    if not LIVE:
+        v.update(vision=sim.vision_state(), decision=sim.decision, smoke_cells=set(sim.smoke), log=list(sim.log))
+    else:
+        live = load_live_state(SHARED_DIR, mall)     # state.json (schema_v1) first, then live_state.json
+        vision = live["vision"]
+        rb = vision["robot"]
+        decision = live["navigation"]
+        if decision is None and rb.get("detected"):  # no controller yet: plan locally from vision
+            fires = {(f["row"], f["col"]) for f in vision["fire_cells"]}
+            decision = mall.decide(fires, (rb["row"], rb["col"]), rb["heading"])
+        if decision is None:
+            decision = {"action_state": "IDLE", "selected_fire_zone": None, "fire_cluster_cells": [],
+                        "target_standoff_cell": None, "priority_score": 0.0, "water_allowed": True,
+                        "path": [], "next_command": "S", "reason": "Waiting for live data..."}
+        hist = st.session_state.setdefault("live_log", [])
+        if not hist or hist[-1]["cmd"] != decision["next_command"] or hist[-1]["reason"] != decision["reason"]:
+            hist.append({"tick": len(hist) + 1, "cmd": decision["next_command"],
+                         "state": live["mission_state"] or decision["action_state"], "reason": decision["reason"]})
+            del hist[:-200]
+        v.update(vision=vision, decision=decision, smoke_cells=set(), log=live["command_log"] or list(hist),
+                 plan=live["emergency_plan"], stale=live["stale"], has_live_vision=live["has_vision"],
+                 live_issues=live["issues"] + [f"controller: {w}" for w in live["controller_warnings"]],
+                 live=live, mission_state=live["mission_state"], telemetry=live["telemetry"])
+
+    vision, decision, mission = v["vision"], v["decision"], v["mission_state"]
+    v["fire_cells"] = {(f["row"], f["col"]) for f in vision["fire_cells"]}
+    v["robot"] = vision["robot"]
+    v["state"] = decision["action_state"]                  # internal state (drives logic)
+    v["display_state"] = mission or v["state"]             # schema_v1 action_state when available
+    v["zone_name"] = zone_label(decision.get("selected_fire_zone"))
+    zone_engaged = bool(decision.get("selected_fire_zone")) and mission not in ("COMPLETED", "IDLE")
+    v["incident_active"] = (vision["status"] != "SAFE" or v["state"] == "SAFETY_HOLD" or zone_engaged) \
+        and v["has_live_vision"]
+    if decision.get("selected_fire_zone"):
+        v["plan_zone"], v["plan_water"] = decision["selected_fire_zone"], decision.get("water_allowed", True)
+    elif v["smoke_cells"]:
+        v["plan_zone"] = mall.zone_of[sorted(v["smoke_cells"])[0]]
+        v["plan_water"] = mall.zones[v["plan_zone"]]["water_allowed"]
+    else:
+        v["plan_zone"], v["plan_water"] = "general", True
+    v["plan_cells"] = decision.get("fire_cluster_cells") or [[f["row"], f["col"]] for f in vision["fire_cells"]]
+    v["plan_status"] = "FIRE" if (v["state"] == "SAFETY_HOLD" or zone_engaged) else vision["status"]
+    v["copilot_ctx"] = ({"zone": v["plan_zone"], "status": v["plan_status"], "water_allowed": v["plan_water"]}
+                        if v["incident_active"] else None)
+    return v
+
+
+def get_view(refresh: bool = False) -> dict:
+    """Simulation: always fresh (in-memory). Live: one file read per ~0.25 s shared by all fragments."""
+    if not LIVE:
+        return build_view()
+    cached = st.session_state.get("_live_view")
+    if refresh or cached is None or time.time() - cached[0] > 0.25:
+        cached = (time.time(), build_view())
+        st.session_state["_live_view"] = cached
+    return cached[1]
 
 
 # ================================================================ floor plan
-def grid_figure() -> go.Figure:
-    fig = go.Figure()
-    rows, cols = mall.rows, mall.cols
+@st.cache_resource
+def static_floor_layers(rows: int, cols: int, walls_key: str, zones_key: str, exits_key: str):
+    """Cells, wall hatching, zone tags, coordinates and exit labels never change:
+    build them once per config instead of ~150 add_shape() calls on every refresh."""
+    shapes, notes = [], []
     h = 0.47
     tagged = set()
     for r in range(rows):
         for c in range(cols):
             if mall.walls[r][c]:
-                fig.add_shape(type="rect", x0=c - h, x1=c + h, y0=r - h, y1=r + h, layer="below",
-                              fillcolor=C["wall"], line=dict(color="#1A1F28", width=1))
-                for d in (-0.47, -0.235, 0.0, 0.235, 0.47):  # 45-degree hatch, clipped to the cell
+                shapes.append(dict(type="rect", x0=c - h, x1=c + h, y0=r - h, y1=r + h, layer="below",
+                                   fillcolor=C["wall"], line=dict(color="#1A1F28", width=1)))
+                for d in (-0.47, -0.235, 0.0, 0.235, 0.47):          # 45-degree hatch, clipped to the cell
                     u0, u1 = max(-h, -h + d), min(h, h + d)
                     if u1 - u0 > 0.02:
-                        fig.add_shape(type="line", x0=c + u0, y0=r + u0 - d, x1=c + u1, y1=r + u1 - d,
-                                      line=dict(color=C["hatch"], width=1), layer="below")
+                        shapes.append(dict(type="line", x0=c + u0, y0=r + u0 - d, x1=c + u1, y1=r + u1 - d,
+                                           line=dict(color=C["hatch"], width=1), layer="below"))
                 continue
             z = mall.zone_of[(r, c)]
             edge = ZONE_ACCENT.get(z)
-            fig.add_shape(type="rect", x0=c - h, x1=c + h, y0=r - h, y1=r + h, layer="below",
-                          fillcolor=C.get(z, C["corridor"]),
-                          line=dict(color=hex_rgba(edge, 0.4) if edge else C["border"], width=1))
+            shapes.append(dict(type="rect", x0=c - h, x1=c + h, y0=r - h, y1=r + h, layer="below",
+                               fillcolor=C.get(z, C["corridor"]),
+                               line=dict(color=hex_rgba(edge, 0.4) if edge else C["border"], width=1)))
             if z in ZONE_TAG and z not in tagged:
                 tagged.add(z)
-                fig.add_annotation(x=c - h + 0.05, y=r - h + 0.04, text=ZONE_TAG[z], showarrow=False,
-                                   xanchor="left", yanchor="top",
-                                   font=dict(family=PLOT_MONO, size=9, color=edge))
-            fig.add_annotation(x=c + h - 0.04, y=r + h - 0.03, text=f"{r},{c}", showarrow=False,
-                               xanchor="right", yanchor="bottom",
-                               font=dict(family=PLOT_MONO, size=8, color="#343B48"))
-
-    # emergency exits (main exit already carries its zone tag)
-    for name, (er, ec) in mall.config.get("exits", {}).items():
+                notes.append(dict(x=c - h + 0.05, y=r - h + 0.04, text=ZONE_TAG[z], showarrow=False,
+                                  xanchor="left", yanchor="top", font=dict(family=PLOT_MONO, size=9, color=edge)))
+            notes.append(dict(x=c + h - 0.04, y=r + h - 0.03, text=f"{r},{c}", showarrow=False,
+                              xanchor="right", yanchor="bottom", font=dict(family=PLOT_MONO, size=8, color="#343B48")))
+    for name, (er, ec) in mall.config.get("exits", {}).items():       # main exit already carries its zone tag
         if mall.zone_of.get((er, ec)) == "main_exit":
             continue
         code = name.split()[-1] if "-" in name.split()[-1] else "EXIT"
-        fig.add_annotation(x=ec + h - 0.05, y=er - h + 0.04, text=f"EXIT {code}", showarrow=False,
-                           xanchor="right", yanchor="top", hovertext=name,
-                           font=dict(family=PLOT_MONO, size=8.5, color=C["safe"]))
+        notes.append(dict(x=ec + h - 0.05, y=er - h + 0.04, text=f"EXIT {code}", showarrow=False,
+                          xanchor="right", yanchor="top", hovertext=name,
+                          font=dict(family=PLOT_MONO, size=8.5, color=C["safe"])))
+    return shapes, notes
 
-    # selected fire cluster
-    for r, c in decision.get("fire_cluster_cells") or []:
-        fig.add_shape(type="rect", x0=c - .42, x1=c + .42, y0=r - .42, y1=r + .42,
-                      line=dict(color=C["hold"] if state == "SAFETY_HOLD" else C["fire"], width=1.5, dash="dash"))
-    # BFS path
-    path = decision.get("path") or []
+
+def grid_figure(v: dict) -> go.Figure:
+    decision, state, robot, fire_cells = v["decision"], v["state"], v["robot"], v["fire_cells"]
+    rows, cols = mall.rows, mall.cols
+    static_shapes, static_notes = static_floor_layers(
+        rows, cols, str(mall.walls), str(sorted(mall.zones)), str(sorted(mall.config.get("exits", {}).items())))
+    shapes, traces = list(static_shapes), []
+
+    for r, c in decision.get("fire_cluster_cells") or []:              # selected fire cluster
+        shapes.append(dict(type="rect", x0=c - .42, x1=c + .42, y0=r - .42, y1=r + .42,
+                           line=dict(color=C["hold"] if state == "SAFETY_HOLD" else C["fire"], width=1.5, dash="dash")))
+    path = decision.get("path") or []                                   # BFS path
     if len(path) > 1:
-        fig.add_trace(go.Scatter(x=[p[1] for p in path], y=[p[0] for p in path], mode="lines+markers",
+        traces.append(go.Scatter(x=[p[1] for p in path], y=[p[0] for p in path], mode="lines+markers",
                                  hoverinfo="skip", line=dict(color=C["accent"], width=2, dash="dash"),
                                  marker=dict(size=5, color=C["accent"])))
-    # standoff target: corner brackets
-    so = decision.get("target_standoff_cell")
+    so = decision.get("target_standoff_cell")                           # standoff: corner brackets
     if so:
         sr, sc, k, a = so[0], so[1], 0.40, 0.15
         for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
             x, y = sc + dx * k, sr + dy * k
-            fig.add_shape(type="line", x0=x, y0=y, x1=x - dx * a, y1=y, line=dict(color=C["standoff"], width=2))
-            fig.add_shape(type="line", x0=x, y0=y, x1=x, y1=y - dy * a, line=dict(color=C["standoff"], width=2))
-    # smoke: soft dashed rings
-    for r, c in smoke_cells:
+            shapes.append(dict(type="line", x0=x, y0=y, x1=x - dx * a, y1=y, line=dict(color=C["standoff"], width=2)))
+            shapes.append(dict(type="line", x0=x, y0=y, x1=x, y1=y - dy * a, line=dict(color=C["standoff"], width=2)))
+    for r, c in v["smoke_cells"]:                                       # smoke: dashed rings
         for rad, dash in ((0.30, "dot"), (0.18, "dash")):
-            fig.add_shape(type="circle", x0=c - rad, x1=c + rad, y0=r - rad, y1=r + rad,
-                          line=dict(color=C["smoke"], width=1.3, dash=dash), fillcolor="rgba(210,153,34,0.05)")
-    # fire: glowing diamond beacon
-    if fire_cells:
+            shapes.append(dict(type="circle", x0=c - rad, x1=c + rad, y0=r - rad, y1=r + rad,
+                               line=dict(color=C["smoke"], width=1.3, dash=dash), fillcolor="rgba(210,153,34,0.05)"))
+    if fire_cells:                                                      # fire: glowing diamond beacon
         fx, fy = [c for _, c in fire_cells], [r for r, _ in fire_cells]
         for size, color in ((36, "rgba(248,81,73,0.14)"), (24, "rgba(248,81,73,0.30)")):
-            fig.add_trace(go.Scatter(x=fx, y=fy, mode="markers", hoverinfo="skip",
+            traces.append(go.Scatter(x=fx, y=fy, mode="markers", hoverinfo="skip",
                                      marker=dict(symbol="diamond", size=size, color=color)))
-        fig.add_trace(go.Scatter(x=fx, y=fy, mode="markers", hoverinfo="text",
+        traces.append(go.Scatter(x=fx, y=fy, mode="markers", hoverinfo="text",
                                  hovertext=[f"FIRE {rc(r, c)}" for r, c in fire_cells],
                                  marker=dict(symbol="diamond", size=13, color=C["fire"],
                                              line=dict(color="#FFB4AE", width=1))))
-    # robot: directional chevron with halo
-    if robot.get("detected") and robot.get("row") is not None:
+    if robot.get("detected") and robot.get("row") is not None:          # robot: chevron + halo
         rx, ry = robot["col"], robot["row"]
-        fig.add_trace(go.Scatter(x=[rx], y=[ry], mode="markers", hoverinfo="skip",
+        traces.append(go.Scatter(x=[rx], y=[ry], mode="markers", hoverinfo="skip",
                                  marker=dict(symbol="circle-open", size=38, color="rgba(57,197,207,0.35)",
                                              line=dict(width=1))))
-        fig.add_trace(go.Scatter(
+        traces.append(go.Scatter(
             x=[rx], y=[ry], mode="markers", hoverinfo="text",
             hovertext=f"ROBOT {rc(ry, rx)} · HDG {robot['heading']}",
             marker=dict(symbol="triangle-up", size=22, angle=HEADING_ANGLE.get(robot["heading"], 0),
@@ -505,15 +550,18 @@ def grid_figure() -> go.Figure:
 
     axis = dict(showgrid=False, zeroline=False, showline=False, ticks="",
                 tickfont=dict(family=PLOT_MONO, size=10, color=C["dim"]))
-    fig.update_xaxes(range=[-.55, cols - .45], tickvals=list(range(cols)),
-                     ticktext=[f"C{c}" for c in range(cols)], side="top", **axis)
-    fig.update_yaxes(range=[rows - .45, -.55], tickvals=list(range(rows)),
-                     ticktext=[f"R{r}" for r in range(rows)], scaleanchor="x", scaleratio=1, **axis)
-    fig.update_layout(height=520, margin=dict(l=8, r=8, t=8, b=8), showlegend=False,
-                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      hoverlabel=dict(bgcolor=C["panel"], bordercolor=C["border2"],
-                                      font=dict(family=PLOT_MONO, size=11, color=C["text"])))
-    return fig
+    layout = dict(
+        height=520, margin=dict(l=8, r=8, t=8, b=8), showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        shapes=shapes, annotations=list(static_notes),
+        xaxis=dict(range=[-.55, cols - .45], tickvals=list(range(cols)), ticktext=[f"C{c}" for c in range(cols)],
+                   side="top", **axis),
+        yaxis=dict(range=[rows - .45, -.55], tickvals=list(range(rows)), ticktext=[f"R{r}" for r in range(rows)],
+                   scaleanchor="x", scaleratio=1, **axis),
+        hoverlabel=dict(bgcolor=C["panel"], bordercolor=C["border2"],
+                        font=dict(family=PLOT_MONO, size=11, color=C["text"])),
+    )
+    return go.Figure(data=traces, layout=layout)
 
 
 def legend_html() -> str:
@@ -532,99 +580,17 @@ def legend_html() -> str:
     return '<div class="legend">' + "".join(f'<span class="lg">{s}{t}</span>' for s, t in items) + "</div>"
 
 
-# ================================================================ layout
-left, right = st.columns([2.3, 1], gap="medium")
-n_exits = len(mall.config.get("exits", {}))
-
-with left:
-    with st.container(border=True):
-        html_md(section_header("Floor plan // Level G", "grid",
-                               f"GRID {mall.rows}×{mall.cols} · ZONES {len(mall.zones)} · EXITS {n_exits}"))
-        st.plotly_chart(grid_figure(), use_container_width=True, config={"displayModeBar": False})
-        html_md(legend_html())
-
-    # ---- KPI telemetry strip
-    detected = robot.get("detected") and robot.get("row") is not None
-    gate_open = decision.get("water_allowed", True)
-    n_fire = len(fire_cells)
-    kpis = [
-        ("Active fires", f"{n_fire:02d}", "CELLS BURNING" if n_fire else "ALL CLEAR",
-         C["fire"] if n_fire else C["safe"]),
-        ("Priority score", f"{decision.get('priority_score', 0):.2f}", "2·Wz + N − 0.3·D", C["accent"]),
-        ("Robot pose", rc(robot['row'], robot['col']) if detected else "R-·C-",
-         f"HEADING {robot['heading']}" if detected else "NOT DETECTED", C["accent"] if detected else C["dim"]),
-        ("Water gate", "OPEN" if gate_open else "LOCKED", "INTERLOCK CLEAR" if gate_open else "ELECTRICAL INTERLOCK",
-         C["safe"] if gate_open else C["hold"]),
-    ]
-    for col, (lbl, val, subtxt, kc) in zip(st.columns(4), kpis):
-        html_md(f"""<div class="kpi" style="--acc:{kc}"><div class="lbl"><span class="dot"></span>{lbl}</div>
-            <div class="val" style="color:{kc if lbl == 'Water gate' else C['text']}">{val}</div>
-            <div class="sub">{subtxt}</div></div>""", col)
-    st.write("")
-
-    cam, cmdlog = st.columns([1, 1.25], gap="medium")
-    with cam:
-        with st.container(border=True):
-            rec_col = C["fire"] if mode == "Live Mode" and not stale else C["dim"]
-            html_md(section_header("CAM-01 // Overhead feed", "video",
-                                   f'<span class="dot" style="--acc:{rec_col};width:6px;height:6px;display:inline-block;'
-                                   f'margin-right:5px;vertical-align:1px"></span>{"REC" if mode == "Live Mode" else "SIM"}'))
-            shown = False
-            if mode == "Live Mode" and LATEST_FRAME.exists():
-                try:
-                    with Image.open(LATEST_FRAME) as im:
-                        st.image(im.copy(), use_container_width=True)
-                    shown = True
-                except Exception:
-                    pass  # frame mid-write; next poll will show it
-            if not shown:
-                label = "NO SIGNAL" if mode == "Live Mode" else "SIMULATED FEED"
-                status_col = {"FIRE": C["fire"], "SMOKE": C["smoke"]}.get(vision["status"], C["safe"])
-                html_md(f"""<div class="feed"><span class="rt tl"></span><span class="rt tr"></span>
-                    <span class="rt bl"></span><span class="rt br"></span><span class="xh"></span>
-                    <span class="lbl">CAM-01</span><span class="ts">{time.strftime('%Y-%m-%d %H:%M:%S')}</span>
-                    <div class="ctr">{label}</div>
-                    <div class="ro"><span>STATUS <b style="color:{status_col}">{vision['status']}</b></span>
-                    <span>CONF {vision['confidence']:.2f}</span><span>FIRE CELLS {len(fire_cells)}</span></div></div>""")
-
-    with cmdlog:
-        nc = decision["next_command"]
-        rows_html = "".join(
-            f'<div class="row"><span class="n">#{e["tick"]:03d}</span>'
-            f'<span class="badge-cmd" style="background:{CMD_COLORS[e["cmd"]]}">{e["cmd"]}</span>'
-            f'<span>{html.escape(e["reason"])}</span></div>' for e in reversed(log[-40:]))
-        html_md(f"""<div class="card">{section_header('Event log // Robot commands', 'terminal', f'{len(log)} EVENTS')}
-            <div class="nextcmd"><span class="dim mono" style="font-size:10.5px">NEXT</span>
-            <span class="badge-cmd" style="background:{CMD_COLORS[nc]}">{nc}</span>
-            <span class="nm">{CMD_NAMES[nc]}</span><span class="st">{state.replace('_', ' ')}</span></div>
-            <div class="reason">{html.escape(decision['reason'])}</div>
-            <div class="log">{rows_html or '<div class="row"><span class="n">---</span><span></span><span class="dim">No commands issued</span></div>'}</div></div>""")
-
-
-# ================================================================ AI co-pilot panel
-incident_active = vision["status"] != "SAFE" or state == "SAFETY_HOLD"
-if decision.get("selected_fire_zone"):
-    plan_zone, plan_water = decision["selected_fire_zone"], decision.get("water_allowed", True)
-elif smoke_cells:
-    plan_zone = mall.zone_of[sorted(smoke_cells)[0]]
-    plan_water = mall.zones[plan_zone]["water_allowed"]
-else:
-    plan_zone, plan_water = "general", True
-plan_cells = decision.get("fire_cluster_cells") or [[f["row"], f["col"]] for f in vision["fire_cells"]]
-plan_status = "FIRE" if state == "SAFETY_HOLD" else vision["status"]
-
+# ================================================================ co-pilot helpers
 DEFAULT_QUESTION = "Can we spray water in the electrical room?"
 QUICK_QUESTIONS = {
     "Water in electrical room?": DEFAULT_QUESTION,
     "Food court evacuation?": "How do we evacuate the food court and shut off the gas?",
     "Main exit blocked?": "What do we do if the main exit is blocked?",
 }
-copilot_ctx = ({"zone": plan_zone, "status": plan_status, "water_allowed": plan_water}
-               if incident_active else None)
 
 
 def run_copilot_question(question: str, ctx) -> None:
-    """Ask the co-pilot and persist the result so robot steps / reruns never erase it."""
+    """Ask the co-pilot and persist the result so robot steps / live refreshes never erase it."""
     result = copilot.ask_sop_copilot(question, ctx)
     st.session_state["copilot_last_qa"] = {"question": question, "answer": result["answer"],
                                            "sources": result["sources"],
@@ -650,87 +616,224 @@ def src_chips(sources) -> str:
     return "".join(f'<span class="srctag">[{html.escape(s)}]</span>' for s in sources)
 
 
-with right:
+# ================================================================ panels (fragments)
+def panel_status() -> None:
+    """Status bar + telemetry + data warnings. Also advances the simulator during Auto-run."""
+    if not LIVE and st.session_state.auto:
+        if sim.is_settled():
+            st.session_state.auto = False
+            st.rerun(scope="app")                       # full rerun: refresh the toggle, stop polling
+        sim.step()
+    v = get_view(refresh=True)
+    vision, state, mission, live = v["vision"], v["state"], v["mission_state"], v["live"]
+    zone_name, fire_cells = v["zone_name"], v["fire_cells"]
+    if not v["has_live_vision"]:
+        acc, ico_name, title = C["accent"], "link", "AWAITING LIVE DATA"
+        sub = v["live_issues"][0] if v["live_issues"] else "Waiting for shared/state.json or shared/live_state.json"
+    elif mission in ERROR_STATES:
+        acc, ico_name, title = C["fire"], "alert", mission.replace("_", " ")
+        sub = (f"{live.get('error_code') or 'NO ERROR CODE'} · "
+               f"{live.get('error_message') or 'controller reported an error without a message'}")
+    elif state == "SAFETY_HOLD":
+        acc, ico_name, title = C["hold"], "lock", "SAFETY HOLD — WATER LOCKED"
+        sub = f"Fire in {zone_name} · water interlock engaged · dispatch CO2 team and isolate power"
+    elif mission == "OBSTACLE_BLOCKED":
+        acc, ico_name, title = C["smoke"], "alert", "OBSTACLE BLOCKED"
+        sub = f"Path obstructed · robot holding position · target zone: {zone_name or '—'}"
+    elif vision["status"] == "FIRE":
+        acc, ico_name, title = C["fire"], "flame", "ACTIVE FIRE"
+        sub = (f"{v['display_state'].replace('_', ' ')} · target zone: {zone_name or '—'} · "
+               f"{len(fire_cells)} cell(s) burning")
+    elif vision["status"] == "SMOKE":
+        acc, ico_name, title = C["smoke"], "alert", "SMOKE PRE-ALERT"
+        sub = "Smoke detected · no flame confirmed · robot on standby, pump off"
+    elif mission == "COMPLETED":
+        acc, ico_name, title = C["teal"], "shield", "MISSION COMPLETE"
+        sub = "All target fires extinguished · robot idle · pump off"
+    else:
+        acc, ico_name, title = C["safe"], "shield", "SYSTEM NOMINAL"
+        sub = "All zones clear · no smoke or fire detected"
+    if state == "BLOCKED" and mission is None:
+        sub = "Robot path BLOCKED · " + v["decision"]["reason"]
+    live_dot = "live" if (state == "SAFETY_HOLD" or vision["status"] != "SAFE"
+                          or mission in ERROR_STATES + ("OBSTACLE_BLOCKED",)) else ""
+    mode_pill = "LIVE FEED" if LIVE else "SIMULATION"
+    src_pill = (f'<span class="pill">SRC {html.escape(live["source"])} · '
+                f'{"V1" if live["schema"] == "schema_v1" else "LEGACY"}</span>' if LIVE and live.get("source") else "")
+    stale_pill = (f'<span class="pill" style="color:{C["smoke"]};border-color:{C["smoke"]}66">STALE DATA</span>'
+                  if v["stale"] and LIVE else "")
+    html_md(f"""<div class="statusbar" style="--acc:{acc}">
+      <div class="sb-left"><span class="dot {live_dot}"></span>
+        <div><div class="sb-title">{icon(ico_name, 16)}{title}</div><div class="sb-sub">{html.escape(sub)}</div></div></div>
+      <div class="sb-right">{stale_pill}{src_pill}<span class="pill">{mode_pill}</span>
+        <span class="clock">{time.strftime('%H:%M:%S')}</span></div></div>""")
+    if LIVE:
+        html_md(telemetry_strip(v["telemetry"], live.get("source"), live.get("schema")))
+        if v["live_issues"] and v["has_live_vision"]:
+            html_md('<div class="issues"><span class="t">LIVE DATA WARNINGS</span>'
+                    + "".join(f"<div>{html.escape(i)}</div>" for i in v["live_issues"][:5]) + "</div>")
+
+
+def panel_left() -> None:
+    """Floor plan, KPI strip, camera feed and command log."""
+    v = get_view()
+    vision, decision, robot, fire_cells, log = v["vision"], v["decision"], v["robot"], v["fire_cells"], v["log"]
     with st.container(border=True):
-        active_plan = None
-        if incident_active:
-            active_plan = plan or copilot.get_emergency_plan(plan_zone, plan_status, plan_water, plan_cells)
-        badge_mode = (active_plan or {}).get("engine_mode") or copilot.engine_status()["mode"]
-        html_md(f'<div class="hdr"><span class="ttl">{icon("cpu")}AI Emergency Co-pilot</span>'
-                f'{engine_badge(badge_mode)}</div>')
+        html_md(section_header("Floor plan // Level G", "grid",
+                               f"GRID {mall.rows}×{mall.cols} · ZONES {len(mall.zones)} · "
+                               f"EXITS {len(mall.config.get('exits', {}))}"))
+        st.plotly_chart(grid_figure(v), use_container_width=True, config={"displayModeBar": False},
+                        key="floor_plan")
+        html_md(legend_html())
 
-        if not active_plan:
-            n_sections = len(copilot.get_kb().chunks)
-            html_md(f"""<div class="standby" style="--acc:{C['safe']}"><span class="dot" style="margin-top:4px"></span>
-                <div><div class="t">Standby</div>
-                <div class="d">SOP Knowledge Base Indexed · <span class="mono">{n_sections}</span> sections ready.
-                An emergency plan loads automatically on SMOKE, FIRE or SAFETY HOLD.</div></div></div>""")
-        else:
-            pl = active_plan
-            sev = pl.get("severity", "HIGH")
-            interlock = "" if pl.get("water_allowed", True) else (
-                f'<div class="interlock">{icon("nowater", 16, "#FF7B72")}<div>'
-                f'<div class="t">ELECTRICAL INTERLOCK — NO WATER</div>'
-                f'<div class="d">Water spray is forbidden in this zone. Use CO2 / dry-chemical only.</div></div></div>')
-            steps = "".join(f"<li>{html.escape(s)}</li>" for s in pl.get("evacuation_steps", []))
-            exits = html.escape(" · ".join(pl.get("nearest_exits", [])) or "—")
-            html_md(f"""<div class="micro" style="margin-top:4px">Active emergency plan</div>
-                <div class="zonehd"><span class="sev" style="background:{SEVERITY_COLORS.get(sev, C['fire'])}">{sev}</span>
-                <b>{html.escape(str(pl.get('zone', '')).replace('_', ' ').title())}</b></div>
-                {interlock}
-                <div class="warnline">{icon('alert', 14)}<span>{html.escape(pl.get('safety_warning', ''))}</span></div>
-                <div class="kv"><span class="k">{icon('exit', 12)} Exits</span><span>{exits}</span></div>
-                <div class="micro">Response &amp; evacuation steps</div>
-                <ol class="steps">{steps}</ol>
-                <div class="qa-meta"><span class="dim mono" style="font-size:10px;margin-right:6px">SOURCES</span>
-                {src_chips(pl.get('retrieved_sources', []))}</div>""")
-            report = copilot.generate_incident_report(vision, decision, pl)
-            st.download_button("Download Incident Report (.md)", data=report, key="dl_report",
-                               file_name=f"incident_report_{pl.get('zone', 'mall')}_{time.strftime('%Y%m%d')}.md",
-                               mime="text/markdown", use_container_width=True)
+    detected = robot.get("detected") and robot.get("row") is not None
+    gate_open = decision.get("water_allowed", True)
+    n_fire = len(fire_cells)
+    kpis = [
+        ("Active fires", f"{n_fire:02d}", "CELLS BURNING" if n_fire else "ALL CLEAR",
+         C["fire"] if n_fire else C["safe"]),
+        ("Priority score", f"{decision.get('priority_score', 0):.2f}", "2·Wz + N − 0.3·D", C["accent"]),
+        ("Robot pose", rc(robot['row'], robot['col']) if detected else "R-·C-",
+         f"HEADING {robot['heading']}" if detected else "NOT DETECTED", C["accent"] if detected else C["dim"]),
+        ("Water gate", "OPEN" if gate_open else "LOCKED", "INTERLOCK CLEAR" if gate_open else "ELECTRICAL INTERLOCK",
+         C["safe"] if gate_open else C["hold"]),
+    ]
+    for col, (lbl, val, subtxt, kc) in zip(st.columns(4), kpis):
+        html_md(f"""<div class="kpi" style="--acc:{kc}"><div class="lbl"><span class="dot"></span>{lbl}</div>
+            <div class="val" style="color:{kc if lbl == 'Water gate' else C['text']}">{val}</div>
+            <div class="sub">{subtxt}</div></div>""", col)
+    st.write("")
 
-        html_md(f'<div class="sep"></div><div class="hdr"><span class="ttl">{icon("help")}Ask Safety Co-pilot</span>'
-                f'<span class="meta">SOP-GROUNDED</span></div>')
-        # A form submits on Enter OR on the Ask button; its value survives reruns via the key.
-        with st.form("sop_qa_form", clear_on_submit=False, border=False):
-            question = st.text_input("Ask Safety Co-pilot", key="sop_question",
-                                     placeholder=DEFAULT_QUESTION, label_visibility="collapsed")
-            asked = st.form_submit_button("Ask", use_container_width=True)
-        if asked:
-            run_copilot_question(question.strip() or DEFAULT_QUESTION, copilot_ctx)
+    cam, cmdlog = st.columns([1, 1.25], gap="medium")
+    with cam:
+        with st.container(border=True):
+            rec_col = C["fire"] if LIVE and not v["stale"] else C["dim"]
+            html_md(section_header("CAM-01 // Overhead feed", "video",
+                                   f'<span class="dot" style="--acc:{rec_col};width:6px;height:6px;display:inline-block;'
+                                   f'margin-right:5px;vertical-align:1px"></span>{"REC" if LIVE else "SIM"}'))
+            shown = False
+            if LIVE and LATEST_FRAME.exists():
+                try:
+                    with Image.open(LATEST_FRAME) as im:
+                        st.image(im.copy(), use_container_width=True)
+                    shown = True
+                except Exception:
+                    pass  # frame mid-replace; the next refresh shows it
+            if not shown:
+                label = "NO SIGNAL" if LIVE else "SIMULATED FEED"
+                status_col = {"FIRE": C["fire"], "SMOKE": C["smoke"]}.get(vision["status"], C["safe"])
+                html_md(f"""<div class="feed"><span class="rt tl"></span><span class="rt tr"></span>
+                    <span class="rt bl"></span><span class="rt br"></span><span class="xh"></span>
+                    <span class="lbl">CAM-01</span><span class="ts">{time.strftime('%Y-%m-%d %H:%M:%S')}</span>
+                    <div class="ctr">{label}</div>
+                    <div class="ro"><span>STATUS <b style="color:{status_col}">{vision['status']}</b></span>
+                    <span>CONF {vision['confidence']:.2f}</span><span>FIRE CELLS {len(fire_cells)}</span></div></div>""")
 
-        html_md('<div class="micro" style="margin:6px 0 4px 0">Quick questions</div>')
-        for i, (label, full_q) in enumerate(QUICK_QUESTIONS.items()):
-            if st.button(label, key=f"qq_{i}", help=full_q, use_container_width=True):
-                run_copilot_question(full_q, copilot_ctx)
+    with cmdlog:
+        nc = decision["next_command"]
+        queue = decision.get("commands_queue") or []
+        queue_html = ('<div class="reason mono" style="margin-top:-2px">QUEUE&nbsp; '
+                      + " ".join(f'<span class="badge-cmd" style="background:{CMD_COLORS.get(q, C["muted"])}">{q}</span>'
+                                 for q in queue[:12]) + "</div>") if queue else ""
+        rows_html = "".join(
+            f'<div class="row"><span class="n">#{e["tick"]:03d}</span>'
+            f'<span class="badge-cmd" style="background:{CMD_COLORS.get(e["cmd"], C["muted"])}">{html.escape(e["cmd"])}</span>'
+            f'<span>{html.escape(e["reason"])}</span></div>' for e in reversed(log[-40:]))
+        html_md(f"""<div class="card">{section_header('Event log // Robot commands', 'terminal', f'{len(log)} EVENTS')}
+            <div class="nextcmd"><span class="dim mono" style="font-size:10.5px">NEXT</span>
+            <span class="badge-cmd" style="background:{CMD_COLORS.get(nc, C['muted'])}">{nc}</span>
+            <span class="nm">{CMD_NAMES.get(nc, nc)}</span><span class="st">{v['display_state'].replace('_', ' ')}</span></div>
+            {queue_html}
+            <div class="reason">{html.escape(decision['reason'])}</div>
+            <div class="log">{rows_html or '<div class="row"><span class="n">---</span><span></span><span class="dim">No commands issued</span></div>'}</div></div>""")
 
-        qa = st.session_state.get("copilot_last_qa")
-        if qa:
-            answer_html = format_answer(qa["answer"])
-            html_md(f"""<div class="qa-q">Q · <b>{html.escape(qa['question'])}</b></div>
-                <div class="answer">{answer_html}</div>
-                <div class="qa-meta">{src_chips(qa['sources']) or '<span class="dim mono" style="font-size:10.5px">NO SOP MATCH</span>'}
-                <span class="dim mono" style="font-size:10px;margin-left:auto">{engine_label(qa['engine_mode'])}</span></div>""")
 
+def panel_plan() -> None:
+    """Co-pilot header + active emergency plan + incident report download."""
+    v = get_view()
+    active_plan = None
+    if v["incident_active"]:
+        active_plan = v["plan"] or copilot.get_emergency_plan(v["plan_zone"], v["plan_status"],
+                                                              v["plan_water"], v["plan_cells"])
+    badge_mode = (active_plan or {}).get("engine_mode") or copilot.engine_status()["mode"]
+    html_md(f'<div class="hdr"><span class="ttl">{icon("cpu")}AI Emergency Co-pilot</span>'
+            f'{engine_badge(badge_mode)}</div>')
+    if not active_plan:
+        html_md(f"""<div class="standby" style="--acc:{C['safe']}"><span class="dot" style="margin-top:4px"></span>
+            <div><div class="t">Standby</div>
+            <div class="d">SOP Knowledge Base Indexed · <span class="mono">{len(kb.chunks)}</span> sections ready.
+            An emergency plan loads automatically on SMOKE, FIRE or SAFETY HOLD.</div></div></div>""")
+        return
+    pl = active_plan
+    sev = pl.get("severity", "HIGH")
+    interlock = "" if pl.get("water_allowed", True) else (
+        f'<div class="interlock">{icon("nowater", 16, "#FF7B72")}<div>'
+        f'<div class="t">ELECTRICAL INTERLOCK — NO WATER</div>'
+        f'<div class="d">Water spray is forbidden in this zone. Use CO2 / dry-chemical only.</div></div></div>')
+    steps = "".join(f"<li>{html.escape(s)}</li>" for s in pl.get("evacuation_steps", []))
+    exits = html.escape(" · ".join(pl.get("nearest_exits", [])) or "—")
+    html_md(f"""<div class="micro" style="margin-top:4px">Active emergency plan</div>
+        <div class="zonehd"><span class="sev" style="background:{SEVERITY_COLORS.get(sev, C['fire'])}">{sev}</span>
+        <b>{html.escape(zone_label(pl.get('zone')) or 'General')}</b></div>
+        {interlock}
+        <div class="warnline">{icon('alert', 14)}<span>{html.escape(pl.get('safety_warning', ''))}</span></div>
+        <div class="kv"><span class="k">{icon('exit', 12)} Exits</span><span>{exits}</span></div>
+        <div class="micro">Response &amp; evacuation steps</div>
+        <ol class="steps">{steps}</ol>
+        <div class="qa-meta"><span class="dim mono" style="font-size:10px;margin-right:6px">SOURCES</span>
+        {src_chips(pl.get('retrieved_sources', []))}</div>""")
+    report = copilot.generate_incident_report(v["vision"], v["decision"], pl)
+    st.download_button("Download Incident Report (.md)", data=report, key="dl_report",
+                       file_name=f"incident_report_{pl.get('zone', 'mall')}_{time.strftime('%Y%m%d')}.md",
+                       mime="text/markdown", use_container_width=True)
+
+
+def panel_qa() -> None:
+    """Ask Safety Co-pilot. Deliberately NOT polled: live refreshes never re-render the input box."""
+    html_md(f'<div class="sep"></div><div class="hdr"><span class="ttl">{icon("help")}Ask Safety Co-pilot</span>'
+            f'<span class="meta">SOP-GROUNDED</span></div>')
+    with st.form("sop_qa_form", clear_on_submit=False, border=False):   # Enter or Ask submits
+        question = st.text_input("Ask Safety Co-pilot", key="sop_question",
+                                 placeholder=DEFAULT_QUESTION, label_visibility="collapsed")
+        asked = st.form_submit_button("Ask", use_container_width=True)
+    if asked:
+        run_copilot_question(question.strip() or DEFAULT_QUESTION, get_view(refresh=LIVE)["copilot_ctx"])
+    html_md('<div class="micro" style="margin:6px 0 4px 0">Quick questions</div>')
+    for i, (label, full_q) in enumerate(QUICK_QUESTIONS.items()):
+        if st.button(label, key=f"qq_{i}", help=full_q, use_container_width=True):
+            run_copilot_question(full_q, get_view(refresh=LIVE)["copilot_ctx"])
+    qa = st.session_state.get("copilot_last_qa")
+    if qa:
+        html_md(f"""<div class="qa-q">Q · <b>{html.escape(qa['question'])}</b></div>
+            <div class="answer">{format_answer(qa['answer'])}</div>
+            <div class="qa-meta">{src_chips(qa['sources']) or '<span class="dim mono" style="font-size:10.5px">NO SOP MATCH</span>'}
+            <span class="dim mono" style="font-size:10px;margin-left:auto">{engine_label(qa['engine_mode'])}</span></div>""")
+
+
+def panel_decision() -> None:
+    v = get_view()
+    decision = v["decision"]
     cluster = decision.get("fire_cluster_cells") or []
     standoff = decision.get("target_standoff_cell")
     html_md(f"""<div class="card">{section_header('Current decision', 'target')}
-        <div class="kv"><span class="k">State</span><span class="mono">{state}</span></div>
-        <div class="kv"><span class="k">Zone</span><span>{zone_name or '—'}</span></div>
+        <div class="kv"><span class="k">State</span><span class="mono">{v['display_state']}</span></div>
+        <div class="kv"><span class="k">Zone</span><span>{v['zone_name'] or '—'}</span></div>
         <div class="kv"><span class="k">Cluster</span><span class="mono">{' '.join(rc(r, c) for r, c in cluster) or '—'}</span></div>
         <div class="kv"><span class="k">Standoff</span><span class="mono">{rc(*standoff) if standoff else '—'}</span></div>
         <div class="kv" style="margin-bottom:0"><span class="k">Path</span>
         <span class="mono">{max(len(decision.get('path') or []) - 1, 0)} STEPS</span></div></div>""")
 
 
-# ================================================================ refresh loops
-if mode == "Simulation Mode" and st.session_state.auto:
-    if sim.is_settled():
-        st.session_state.auto = False
-        st.rerun()
-    time.sleep(AUTO_STEP_SECONDS)
-    sim.step()
-    st.rerun()
-elif mode == "Live Mode":
-    time.sleep(POLL_SECONDS)
-    st.rerun()
+# ================================================================ layout
+# Polled panels refresh themselves every REFRESH_S seconds (Live Mode / Auto-run) without a
+# full-script rerun; panel_qa is never polled so typing a question is never interrupted.
+polled = st.fragment(run_every=REFRESH_S)
+polled(panel_status)()
+left, right = st.columns([2.3, 1], gap="medium")
+with left:
+    polled(panel_left)()
+with right:
+    with st.container(border=True):
+        polled(panel_plan)()
+        st.fragment(panel_qa)()
+    polled(panel_decision)()
